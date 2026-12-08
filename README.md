@@ -21,6 +21,7 @@ MyWhoosh uses multiple service endpoints:
 - **Service 20:** `https://service20.mywhoosh.com`
 - **Service 26:** `https://service26.mywhoosh.com/http-service/v1`
 - **Data Recovery:** `https://data-recovery.mywhoosh.com`
+- **Workout Builder Auth:** `https://event.mywhoosh.com/api` (used by the web Workout Builder at `https://workout.mywhoosh.com`)
 
 ## Authentication
 
@@ -1724,6 +1725,113 @@ GET /economy/calculations?CurrentLevel=1
 ```
 
 </details>
+
+---
+
+## Workout Builder (web)
+
+The web Workout Builder at `https://workout.mywhoosh.com` uses its own login and a JSON list endpoint, and uploads to the same `POST /client/custom-workout-upload` documented under [Client](#client). Everything below comes from the builder's JavaScript bundle and from live calls (December 2026).
+
+<details>
+<summary><img src="https://placehold.co/15x15/fca130/fca130.png" alt="POST"/> <b>POST</b> /auth/login - Workout Builder Login</summary>
+
+**Base URL:** Workout Builder Auth (`https://event.mywhoosh.com/api`)
+
+**Authentication:** None
+
+**Request Body:**
+```json
+{
+    "email": "you@example.com",
+    "password": "your-password",
+    "token": "[reCAPTCHA v2 response]"
+}
+```
+
+**Response (fields the builder reads):**
+```json
+{
+    "data": {
+        "token": "eyJ...",
+        "user": {
+            "email": "you@example.com",
+            "firstname": "...",
+            "lastname": "...",
+            "avatar": "...",
+            "whoosh_user_id": "[whoosh-id]",
+            "isCoach": false
+        }
+    }
+}
+```
+
+*Notes:*
+- `token` is a Google reCAPTCHA v2 checkbox response from the login page, so this login can't be completed without a browser and a person to tick the box.
+- The returned `token` works as the Bearer token on the Coaching API. It is a JWT whose `exp` was 15 days after login.
+- The builder keeps the session in `localStorage` (`token`, `userId`, `userEmail`, `userName`, `userRole`). A browser-automation tool can read the token from there after you log in.
+
+</details>
+
+<details>
+<summary><img src="https://placehold.co/15x15/49cc90/49cc90.png" alt="GET"/> <b>GET</b> /workout-builder/my-workouts/{sportsModeType} - List Custom Workouts (JSON)</summary>
+
+**Base URL:** Coaching API
+
+**Authentication:** Required
+
+**Path Parameters:**
+- `sportsModeType` (integer): `0` cycling, `1` running, `3` rowing
+
+**Description:** Returns the player's custom workouts as JSON, so there is no ZIP to download. The builder's library page uses this call.
+
+**Response:**
+```json
+{
+    "data": [
+        {
+            "_id": "[mongo-object-id]",
+            "UserId": "[whoosh-id]",
+            "SportsModeType": 0,
+            "WorkoutId": 1765432100000,
+            "Name": "Custom Workout",
+            "Time": 3000,
+            "WorkoutStepsArray": [ /* same shape as the upload */ ],
+            "createdAt": "2026-12-08T02:59:58.000Z",
+            "updatedAt": "2026-12-08T02:59:58.000Z"
+            // ... plus the other upload fields (Mode, ERGMode, IF, TSS, KJ, ...)
+        }
+    ]
+}
+```
+
+*Notes:*
+- When the player has no custom workouts this returns `{"data": []}`. In that case `GET /client/custom-workout-upload/{sportsModeType}` returns `400 {"message": "No workouts found for this user!"}`.
+- The upload's `Id` is stored as `WorkoutId`. Use it with `DELETE /client/custom-workout-upload/{sportsModeType}/{workoutId}`.
+- `updatedAt` changes when a workout is uploaded again with the same `Id`. A client can watch it to confirm that an update was applied.
+
+</details>
+
+### Uploads and deletes are applied asynchronously, one at a time
+
+`POST /client/custom-workout-upload` and `DELETE /client/custom-workout-upload/...` answer at once (`"Custom workout is being uploaded."` / `"...being deleted."`), but the change appears in the list a few seconds later. In repeated live tests, a second write sent while the first was still being processed got the same success response and was then **silently dropped**. For example, two DELETEs sent back-to-back removed only the first workout, and the second one was still there minutes later.
+
+What worked reliably was sending one write at a time: after each write, poll `GET /workout-builder/my-workouts/{sportsModeType}` until the change shows up (a few seconds), and only then send the next. Resend once if it doesn't appear.
+
+### Step format the builder emits
+
+From the builder's serializer, for anyone generating `WorkoutsData` by hand:
+
+- **Steady:** `StepType: "E_Normal"`, `Power` = fraction of FTP (e.g. `0.9`), `StartPower`/`EndPower` = `0`.
+- **Warmup / ramp up:** `StepType: "E_WarmUp"`, `Power: 0`, `StartPower`/`EndPower` = fractions of FTP. A generic ramp is also sent as `E_WarmUp`.
+- **Cooldown:** `StepType: "E_CoolDown"`, same fields as warmup.
+- **Free ride:** `StepType: "E_FreeRide"`, all powers `0`, `FlatRoad: 0|1`.
+- **Intervals:** each on/off step is its own `E_Normal` entry, and the steps of one interval block share an `IntervalId` (`1`, `2`, …). Steps outside intervals use `IntervalId: 0`.
+- **Cadence:** `Rpm` (0 = no target).
+- **Text messages:** `WorkoutMessage: [{"Id": 1, "Time": <seconds from step start>, "Message": "..."}]`. Inside interval steps the builder writes the offset key as `Timeoffset` instead of `Time`.
+- Step `Id`s run `1..n` in order. The builder sets `ShowAveragePower: true`.
+- Workout `Id`: the builder uses `Date.now()` (a 13-digit integer). Any unique integer works, and reusing one updates that workout in place.
+- `TSS`/`IF` are computed from a per-second power trace with a 30 s rolling average (free ride counted as 70% FTP). The `KJ` field actually holds kcal: `Σ watts·s / 1000 / 4.184 / 0.25`.
+- The builder's upload body is `{"UserId": "[whoosh-id]", "SportsModeType": 0, "WorkoutsData": [workout]}`, with one workout per request.
 
 ---
 
